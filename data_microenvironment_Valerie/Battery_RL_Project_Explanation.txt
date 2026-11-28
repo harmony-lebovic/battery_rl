@@ -1,0 +1,46 @@
+BATTERY ENERGY STORAGE RL PROJECT
+What Have been Done So Far (Simple Project Summary)
+
+
+1. COLLECTING REAL ENERGY DATA
+-collected hourly electricity data for 2021–2025 
+-system regions: California (CISO) and Texas (ERCO). 
+-electricity load (demand), solar generation, and wind generation
+- merged these measurements by region and hour into a single dataset.
+
+2. CLEANING AND PREPARING THE DATA
+data=set is cleaned.
+
+- sorted the records chronologically, 
+- all duplicates have been removed
+- small number of missing load and solar measurements - filled these isolated missing values using linear interpolation: a missing value between two known measurements was estimated from the values on either side (did not get the mission data from other websites). Since the data-set is already big, a few missing points could be replaced applying the average of the two neighboring values.
+- each missing hour was estimated using the average of the corresponding hour on the previous and following days.
+-negative solar and wind measurements -  negative values were clipped to zero 
+
+
+3. CREATING A SIMPLIFIED MICROGRID SCENARIO
+I scaled the the energy data and defined a simulated microgrid load. net load can be calculated as:
+
+Net Load = Simulated Microgrid Load - Solar Generation - Wind Generation
+
+A positive net load = demand exceeds the modeled renewable supply. 
+A negative net load = there is a renewable surplus that may be available to charge the battery. 
+
+This is a simplified scenario: it does not represent actual unserved demand across California or Texas
+
+4. BUILDING THE BATTERY ENVIRONMENT
+Custom environment using Gymnasium
+
+The environment includes:
+- state (observation): battery state of charge (SoC), electricity load, solar generation, wind generation, and hour of day.
+- 3 sctions: charge (0), idle (1), or discharge (2).
+- Battery constraints: capacity, maximum charge/discharge power, and efficiency (I choose them manually, since we might need a real technical info about batteries which might take a very long time and much more effort, these parameters can be changed if we ask Claude or get for average used battery parameters).
+- Outcome: the environment updates the battery SoC and calculates energy supplied by the battery and any remaining unmet demand in the simulated microgrid.
+
+
+5. TESTING THE ENVIRONMENT BEFORE TRAINING
+What have been checked:
+- Charging increases the battery's SoC when surplus energy is available.
+- Discharging decreases SoC and can reduce unmet demand.
+- Both the California and Texas environments pass Gymnasium's environment checks.
+
