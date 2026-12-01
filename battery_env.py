@@ -1,0 +1,523 @@
+"""Shared Gymnasium environment for grid-scale battery dispatch.
+
+Builds on Valerie's BatteryEnv (data_microenvironment_Valerie/battery_env.ipynb).
+It keeps her class name, battery parameters (battery_capacity, max_power,
+efficiency), action order (charge ... idle ... discharge), observation order
+(state of charge first) and info keys (unserved_energy, grid_charge,
+grid_discharge, soc).
+
+Units
+-----
+Harmony's normalized data (data/<region>_norm.csv): 1.0 = the region's average
+hourly demand. Each step is one hour, so power and energy share units.
+battery_capacity=2.0 stores two hours of average demand.
+
+What happens each hour
+----------------------
+1. Solar and wind serve demand first. Extra renewable energy can charge the
+   battery for free.
+2. Firm capacity (a constant block standing in for gas, nuclear, hydro and
+   imports) serves what it can of the rest. Spare firm capacity can also charge
+   the battery, at that hour's price.
+3. When discharging, the battery first covers any shortfall, then replaces firm
+   output, which saves that hour's price.
+4. Whatever demand is still unmet is unserved energy.
+
+Reward
+------
+The cost of serving demand, scaled so one unit of unserved energy costs 1:
+
+    reward = -( unserved + (energy_cost + wear_cost * energy_moved) / voll )
+
+    energy_cost = price paid for firm energy charged - price saved by replacing firm output
+
+Price
+-----
+The battery does not move the price. It is 0 in hours with a renewable surplus;
+otherwise it rises with how much firm capacity is in use:
+
+    price = price_min + (price_max - price_min) * (firm_used / firm_cap) ** price_exponent
+
+Both regions use the same formula, so prices differ only because of when
+renewables are available. Firm energy bought by the battery always costs at
+least price_min.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import gymnasium as gym
+import numpy as np
+import pandas as pd
+from gymnasium import spaces
+
+# --------------------------------------------------------------------- settings
+
+DATA_DIR = Path(__file__).resolve().parent / "data"
+
+# Valerie's region codes and Harmony's file names both work
+REGION_NAMES = {"CISO": "caiso", "ERCO": "ercot", "caiso": "caiso", "ercot": "ercot"}
+REGION_TIMEZONES = {"caiso": "America/Los_Angeles", "ercot": "America/Chicago"}
+
+# Each action is a fraction of max_power: positive = charge, 0 = idle, negative = discharge.
+# (1.0, 0.0, -1.0) reproduces Valerie's three actions: 0 = charge, 1 = idle, 2 = discharge.
+DEFAULT_ACTION_LEVELS = (1.0, 0.5, 0.0, -0.5, -1.0)
+
+# Used when the data covers 3 or more years. One year of data uses the is_test column.
+DEFAULT_SPLIT_YEARS = {"train": (2021, 2022, 2023), "val": (2024,), "test": (2025,)}
+
+# What the agent can observe, with fixed bounds shared by both regions.
+# "margin" = renewables + firm capacity - demand; negative means a shortfall.
+# It shows how tight the grid is even though firm capacity differs by region.
+FEATURE_BOUNDS = {
+    "soc": (0.0, 1.0),
+    "demand": (0.0, 10.0),
+    "solar": (0.0, 10.0),
+    "wind": (0.0, 10.0),
+    "price": (0.0, 10.0),
+    "margin": (-10.0, 10.0),
+    "firm_cap": (0.0, 10.0),
+    "hour_sin": (-1.0, 1.0),
+    "hour_cos": (-1.0, 1.0),
+    "doy_sin": (-1.0, 1.0),
+    "doy_cos": (-1.0, 1.0),
+}
+DEFAULT_FEATURES = ("soc", "demand", "solar", "wind", "price", "margin",
+                    "hour_sin", "hour_cos", "doy_sin", "doy_cos")
+
+ONE_HOUR_NS = 3_600 * 10**9
+
+
+# ------------------------------------------------------------- one hour's flows
+
+@dataclass
+class HourFlows:
+    """Energy the battery moved in one hour, measured on the grid side."""
+
+    charge_renewable: float = 0.0     # free surplus stored
+    charge_firm: float = 0.0          # bought from spare firm capacity
+    discharge_shortfall: float = 0.0  # covered demand that would have gone unserved
+    discharge_displace: float = 0.0   # replaced firm output
+
+    @property
+    def charged(self) -> float:
+        return self.charge_renewable + self.charge_firm
+
+    @property
+    def discharged(self) -> float:
+        return self.discharge_shortfall + self.discharge_displace
+
+
+# ------------------------------------------------------------------ environment
+
+class BatteryEnv(gym.Env):
+    """One battery on a CAISO-like or ERCOT-like grid, stepped hour by hour.
+
+    Parameters
+    ----------
+    region : "CISO"/"caiso" or "ERCO"/"ercot"
+    split : "train", "val", "test" or "all"
+    battery_capacity : energy the battery holds, in hours of average demand
+    max_power : most energy it can charge or discharge in one hour
+    efficiency : round-trip efficiency; losses are split evenly between charging and discharging
+    initial_soc : state of charge at the start of each episode (0-1)
+    action_levels : fraction of max_power for each action (+ charge, - discharge)
+    episode_hours : episode length in hours; None runs a whole block of the split
+    allow_firm_charging : whether the battery can charge from spare firm capacity
+    discharge_displaces_firm : whether discharge beyond the shortfall replaces firm output
+    price_min, price_max, price_exponent : the price formula (see module docstring)
+    voll : value of lost load, the cost of one unit of unserved energy, in price units
+    wear_cost : cost per unit of energy moved through the battery, in price units
+    observation_features : which FEATURE_BOUNDS keys the agent sees, in order
+    split_years : years in each split, used when the data covers 3+ years
+    data_path : CSV to load; defaults to data/<region>_norm.csv
+
+    reset() options
+    ---------------
+    {"block": i}   start at the beginning of contiguous block i
+    {"start": row} start at a specific row of the split
+    {"soc": f}     override the starting state of charge
+    """
+
+    metadata = {"render_modes": []}
+
+    def __init__(
+        self,
+        region: str = "CISO",
+        split: str = "train",
+        battery_capacity: float = 2.0,
+        max_power: float = 0.5,
+        efficiency: float = 0.90,
+        initial_soc: float = 0.5,
+        action_levels: tuple[float, ...] = DEFAULT_ACTION_LEVELS,
+        episode_hours: int | None = 168,
+        allow_firm_charging: bool = True,
+        discharge_displaces_firm: bool = True,
+        price_min: float = 0.2,
+        price_max: float = 1.0,
+        price_exponent: float = 2.0,
+        voll: float = 100.0,
+        wear_cost: float = 0.02,
+        observation_features: tuple[str, ...] = DEFAULT_FEATURES,
+        split_years: dict | None = None,
+        data_path: str | Path | None = None,
+    ):
+        super().__init__()
+        _check_arguments(region, split, battery_capacity, max_power, efficiency,
+                         initial_soc, action_levels, observation_features)
+
+        # Battery
+        self.region = REGION_NAMES[region]
+        self.split = split
+        self.battery_capacity = float(battery_capacity)
+        self.max_power = float(max_power)
+        self.efficiency = float(efficiency)
+        self.eta = float(np.sqrt(efficiency))  # one-way efficiency
+        self.initial_soc = float(initial_soc)
+
+        # Decisions and costs
+        self.action_levels = tuple(float(level) for level in action_levels)
+        self.episode_hours = episode_hours
+        self.allow_firm_charging = bool(allow_firm_charging)
+        self.discharge_displaces_firm = bool(discharge_displaces_firm)
+        self.price_min = float(price_min)
+        self.price_max = float(price_max)
+        if self.price_max > FEATURE_BOUNDS["price"][1]:
+            raise ValueError(f"price_max must be at most {FEATURE_BOUNDS['price'][1]} (the observation bound)")
+        self.price_exponent = float(price_exponent)
+        self.voll = float(voll)
+        self.wear_cost = float(wear_cost)
+        self.observation_features = tuple(observation_features)
+
+        data = self._load_split(data_path, split, split_years or DEFAULT_SPLIT_YEARS)
+        self._compute_grid(data)
+        self._compute_time_features(data)
+        self._find_blocks()
+
+        self.action_space = spaces.Discrete(len(self.action_levels))
+        self.observation_space = spaces.Box(
+            low=np.array([FEATURE_BOUNDS[f][0] for f in self.observation_features], dtype=np.float32),
+            high=np.array([FEATURE_BOUNDS[f][1] for f in self.observation_features], dtype=np.float32),
+            dtype=np.float32,
+        )
+
+        self.current_step = 0  # row of the split the agent is deciding for
+        self._end = 0          # row where the current episode stops
+        self.energy = 0.0      # stored energy, same units as battery_capacity
+
+    # ---------------------------------------------------------- setup helpers
+
+    def _load_split(self, data_path, split, split_years) -> pd.DataFrame:
+        """Read the region's data and keep only the requested split."""
+        path = Path(data_path) if data_path else DATA_DIR / f"{self.region}_norm.csv"
+        data = pd.read_csv(path, index_col="Interval Start", parse_dates=True)
+        missing = {"demand", "solar", "wind", "firm_cap", "local_hour"} - set(data.columns)
+        if missing:
+            raise ValueError(f"{path.name} is missing {sorted(missing)}. The environment needs the "
+                             "normalized files from prepare_region.ipynb (data/<region>_norm.csv), "
+                             "not the raw or filled downloads.")
+        years = sorted(set(data.index.year))
+
+        if split == "all":
+            keep = np.ones(len(data), dtype=bool)
+        elif len(years) >= 3:
+            keep = np.isin(data.index.year, split_years[split])
+        elif split == "val":
+            raise ValueError(f"{path.name} covers {years}; a val split needs 3+ years of data")
+        else:
+            keep = (data["is_test"] == (split == "test")).to_numpy()
+
+        if not keep.any():
+            raise ValueError(f"no rows in split {split!r} of {path.name}")
+        return data.loc[keep]
+
+    def _compute_grid(self, data: pd.DataFrame) -> None:
+        """Hourly supply and demand before the battery acts, plus the price."""
+        self.timestamps = data.index
+        self.demand = data["demand"].to_numpy(dtype=np.float64)
+        self.solar = data["solar"].to_numpy(dtype=np.float64)
+        self.wind = data["wind"].to_numpy(dtype=np.float64)
+        self.firm_cap = float(data["firm_cap"].iloc[0])
+
+        renewables = self.solar + self.wind
+        demand_after_renewables = np.clip(self.demand - renewables, 0.0, None)
+
+        self.surplus = np.clip(renewables - self.demand, 0.0, None)        # free energy to store
+        self.firm_used = np.minimum(demand_after_renewables, self.firm_cap)
+        self.headroom = self.firm_cap - self.firm_used                     # spare firm capacity
+        self.shortfall = demand_after_renewables - self.firm_used          # unserved with no battery
+        self.margin = renewables + self.firm_cap - self.demand
+
+        utilization = self.firm_used / self.firm_cap
+        tight_price = self.price_min + (self.price_max - self.price_min) * utilization ** self.price_exponent
+        self.price = np.where(self.surplus > 0, 0.0, tight_price)
+
+    def _compute_time_features(self, data: pd.DataFrame) -> None:
+        """Local hour of day and day of year, as points on a circle."""
+        hour_angle = 2 * np.pi * data["local_hour"].to_numpy() / 24
+        self.hour_sin = np.sin(hour_angle)
+        self.hour_cos = np.cos(hour_angle)
+
+        local_time = data.index.tz_convert(REGION_TIMEZONES[self.region])
+        day_angle = 2 * np.pi * (local_time.dayofyear.to_numpy() - 1) / 365.25
+        self.doy_sin = np.sin(day_angle)
+        self.doy_cos = np.cos(day_angle)
+
+    def _find_blocks(self) -> None:
+        """Split rows into runs of consecutive hours, so episodes never jump in time."""
+        gaps = np.flatnonzero(np.diff(self.timestamps.asi8) != ONE_HOUR_NS) + 1
+        starts = np.r_[0, gaps]
+        ends = np.r_[gaps, len(self.timestamps)]
+        self.blocks = list(zip(starts.tolist(), ends.tolist()))
+
+        if self.episode_hours is None:
+            return
+        # Every row where a full-length episode can start without crossing a gap
+        valid = [np.arange(start, end - self.episode_hours + 1)
+                 for start, end in self.blocks if end - start >= self.episode_hours]
+        if not valid:
+            raise ValueError(f"episode_hours={self.episode_hours} is longer than every {self.split} block")
+        self._valid_starts = np.concatenate(valid)
+
+    # ---------------------------------------------------------------- helpers
+
+    @property
+    def soc(self) -> float:
+        """State of charge, 0 (empty) to 1 (full)."""
+        return self.energy / self.battery_capacity
+
+    @property
+    def idle_action(self) -> int:
+        return int(np.argmin(np.abs(self.action_levels)))
+
+    @property
+    def full_charge_action(self) -> int:
+        return int(np.argmax(self.action_levels))
+
+    @property
+    def full_discharge_action(self) -> int:
+        return int(np.argmin(self.action_levels))
+
+    def _block_end(self, row: int) -> int:
+        return next(end for start, end in self.blocks if start <= row < end)
+
+    def _observation(self) -> np.ndarray:
+        t = min(self.current_step, self._end - 1)  # after the last step, repeat the final hour
+        values = {
+            "soc": self.soc,
+            "demand": self.demand[t],
+            "solar": self.solar[t],
+            "wind": self.wind[t],
+            "price": self.price[t],
+            "margin": self.margin[t],
+            "firm_cap": self.firm_cap,
+            "hour_sin": self.hour_sin[t],
+            "hour_cos": self.hour_cos[t],
+            "doy_sin": self.doy_sin[t],
+            "doy_cos": self.doy_cos[t],
+        }
+        return np.array([values[f] for f in self.observation_features], dtype=np.float32)
+
+    # ---------------------------------------------------------------- gym API
+
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        options = options or {}
+
+        if "block" in options:
+            start, block_end = self.blocks[options["block"]]
+        elif "start" in options:
+            start = int(options["start"])
+            block_end = self._block_end(start)
+        elif self.episode_hours is None:
+            start, block_end = self.blocks[self.np_random.integers(len(self.blocks))]
+        else:
+            start = int(self.np_random.choice(self._valid_starts))
+            block_end = self._block_end(start)
+
+        self.current_step = start
+        if self.episode_hours is None:
+            self._end = block_end
+        else:
+            self._end = min(start + self.episode_hours, block_end)
+        self.energy = self.battery_capacity * float(options.get("soc", self.initial_soc))
+        return self._observation(), {"timestamp": self.timestamps[start]}
+
+    def step(self, action):
+        if self.current_step >= self._end:
+            raise RuntimeError("Episode is over; call reset() first")
+        if not self.action_space.contains(int(action)):
+            raise ValueError(f"invalid action {action}")
+
+        t = self.current_step
+        level = self.action_levels[int(action)]
+
+        if level > 0:
+            flows = self._charge(t, request=level * self.max_power)
+        elif level < 0:
+            flows = self._discharge(t, request=-level * self.max_power)
+        else:
+            flows = HourFlows()
+
+        unserved = self.shortfall[t] - flows.discharge_shortfall
+        energy_cost = self._energy_cost(t, flows)
+        reward = -(unserved + (energy_cost + self.wear_cost * (flows.charged + flows.discharged)) / self.voll)
+
+        self.current_step += 1
+        terminated = False                         # the grid never "ends"
+        truncated = self.current_step >= self._end  # episodes stop on a time limit
+        info = self._info(t, level, flows, unserved, energy_cost)
+        return self._observation(), float(reward), terminated, truncated, info
+
+    # ------------------------------------------------------- one hour of physics
+
+    def _charge(self, t: int, request: float) -> HourFlows:
+        """Store free renewable surplus first, then buy from spare firm capacity."""
+        room = (self.battery_capacity - self.energy) / self.eta  # grid-side energy that fits
+        flows = HourFlows()
+
+        flows.charge_renewable = min(request, self.surplus[t], room)
+        if self.allow_firm_charging:
+            still_wanted = request - flows.charge_renewable
+            still_fits = room - flows.charge_renewable
+            flows.charge_firm = min(still_wanted, self.headroom[t], still_fits)
+
+        self.energy = min(self.battery_capacity, self.energy + flows.charged * self.eta)
+        return flows
+
+    def _discharge(self, t: int, request: float) -> HourFlows:
+        """Cover the shortfall first, then replace firm output."""
+        deliverable = self.energy * self.eta
+        flows = HourFlows()
+
+        flows.discharge_shortfall = min(request, self.shortfall[t], deliverable)
+        if self.discharge_displaces_firm:
+            still_wanted = request - flows.discharge_shortfall
+            still_available = deliverable - flows.discharge_shortfall
+            flows.discharge_displace = min(still_wanted, self.firm_used[t], still_available)
+
+        self.energy = max(0.0, self.energy - flows.discharged / self.eta)
+        return flows
+
+    def _energy_cost(self, t: int, flows: HourFlows) -> float:
+        """Price paid for firm energy bought, minus price saved by replacing firm output."""
+        firm_price = max(self.price[t], self.price_min)  # firm energy is never free
+        return firm_price * flows.charge_firm - self.price[t] * flows.discharge_displace
+
+    def _info(self, t, level, flows, unserved, energy_cost) -> dict:
+        return {
+            # Valerie's keys
+            "unserved_energy": float(unserved),
+            "grid_charge": float(flows.charged),
+            "grid_discharge": float(flows.discharged),
+            "soc": self.soc,
+            # breakdown
+            "timestamp": self.timestamps[t],
+            "action_level": level,
+            "demand": float(self.demand[t]),
+            "shortfall_before_battery": float(self.shortfall[t]),
+            "price": float(self.price[t]),
+            "charge_renewable": float(flows.charge_renewable),
+            "charge_firm": float(flows.charge_firm),
+            "discharge_shortfall": float(flows.discharge_shortfall),
+            "discharge_displace": float(flows.discharge_displace),
+            "energy_cost": float(energy_cost),
+            "spilled": float(self.surplus[t] - flows.charge_renewable),
+        }
+
+
+def _check_arguments(region, split, battery_capacity, max_power, efficiency,
+                     initial_soc, action_levels, observation_features) -> None:
+    if region not in REGION_NAMES:
+        raise ValueError(f"region must be one of {sorted(REGION_NAMES)}, got {region!r}")
+    if split not in ("train", "val", "test", "all"):
+        raise ValueError(f"split must be train, val, test or all, got {split!r}")
+    if battery_capacity <= 0 or max_power <= 0:
+        raise ValueError("battery_capacity and max_power must be positive")
+    if not 0 < efficiency <= 1:
+        raise ValueError("efficiency must be in (0, 1]")
+    if not 0 <= initial_soc <= 1:
+        raise ValueError("initial_soc must be in [0, 1]")
+    if not action_levels or any(abs(level) > 1 for level in action_levels):
+        raise ValueError("action_levels must be non-empty fractions in [-1, 1]")
+    unknown = set(observation_features) - set(FEATURE_BOUNDS)
+    if unknown:
+        raise ValueError(f"unknown observation features: {sorted(unknown)}")
+
+
+# -------------------------------------------------------------------- baselines
+
+Policy = Callable[[np.ndarray, BatteryEnv], int]
+
+
+def no_battery_policy(obs: np.ndarray, env: BatteryEnv) -> int:
+    """Never use the battery."""
+    return env.idle_action
+
+
+def rule_based_policy(obs: np.ndarray, env: BatteryEnv) -> int:
+    """Valerie's test policy: discharge on a shortfall, charge on a renewable surplus, else idle.
+
+    It ignores prices. With allow_firm_charging=True, a full charge in a surplus hour
+    also buys from spare firm capacity when the surplus is smaller than max_power.
+    """
+    t = env.current_step
+    if env.shortfall[t] > 0:
+        return env.full_discharge_action
+    if env.surplus[t] > 0:
+        return env.full_charge_action
+    return env.idle_action
+
+
+# ------------------------------------------------------------------- evaluation
+
+def evaluate(policy: Policy, region: str, split: str = "test", **env_kwargs) -> dict:
+    """Run `policy(obs, env)` over every hour of a split and report the metrics.
+
+    Each contiguous block of the split is one episode. For a Stable-Baselines3 model:
+        evaluate(lambda obs, env: int(model.predict(obs, deterministic=True)[0]), "CISO")
+    """
+    env = BatteryEnv(region=region, split=split, episode_hours=None, **env_kwargs)
+
+    unserved = energy_cost = total_reward = 0.0
+    charged = discharged = firm_bought = 0.0
+    unserved_hours = 0
+
+    for block in range(len(env.blocks)):
+        obs, _ = env.reset(options={"block": block})
+        done = False
+        while not done:
+            obs, reward, terminated, truncated, info = env.step(policy(obs, env))
+            done = terminated or truncated
+
+            unserved += info["unserved_energy"]
+            energy_cost += info["energy_cost"]
+            total_reward += reward
+            charged += info["grid_charge"]
+            discharged += info["grid_discharge"]
+            firm_bought += info["charge_firm"]
+            if info["unserved_energy"] > 1e-12:
+                unserved_hours += 1
+
+    shortfall_without_battery = float(env.shortfall.sum())
+    if shortfall_without_battery > 0:
+        pct_removed = max(0.0, 100 * (1 - unserved / shortfall_without_battery))
+    else:
+        pct_removed = 0.0
+
+    return {
+        "region": env.region,
+        "split": split,
+        "unserved": unserved,
+        "neue_pct": 100 * unserved / float(env.demand.sum()),  # unserved as % of demand
+        "unserved_hours": unserved_hours,
+        "pct_of_shortfall_removed": pct_removed,
+        "energy_cost": energy_cost,
+        "total_reward": total_reward,
+        "firm_energy_bought": firm_bought,
+        "throughput": charged + discharged,
+        "full_cycles": discharged / env.eta / env.battery_capacity,
+    }
