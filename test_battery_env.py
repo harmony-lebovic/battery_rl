@@ -1,8 +1,11 @@
 """Checks for battery_env.py. Run with:  python test_battery_env.py   (or pytest)
 
 Carries over Valerie's checks (Gymnasium env checker, energy balance) and adds
-checks for the normalized data, firm charging, prices and the reward.
+checks for the normalized data, the train/val/test split, firm charging, prices
+and the reward.
 """
+
+import json
 
 from pathlib import Path
 
@@ -13,30 +16,77 @@ from gymnasium.utils.env_checker import check_env
 from battery_env import BatteryEnv, evaluate, no_battery_policy, rule_based_policy
 
 REGIONS = ("CISO", "ERCO")
+FILES = {"CISO": "caiso", "ERCO": "ercot"}
+TIMEZONES = {"CISO": "America/Los_Angeles", "ERCO": "America/Chicago"}
+SPLITS = ("train", "val", "test")
 DATA_DIR = Path(__file__).resolve().parent / "data"
+
+
+def load_norm(region):
+    return pd.read_csv(DATA_DIR / f"{FILES[region]}_norm.csv", index_col="Interval Start", parse_dates=True)
 
 
 def test_gymnasium_checker():
     for region in REGIONS:
         for split in ("train", "test"):
             check_env(BatteryEnv(region, split), skip_render_check=True)
+        check_env(BatteryEnv(region, "val", episode_hours=120), skip_render_check=True)
         check_env(BatteryEnv(region, "test", action_levels=(1.0, 0.0, -1.0)), skip_render_check=True)
 
 
-def test_val_split_needs_multiyear_data():
+def test_splits_follow_local_calendar_days():
+    # Days 1-16 of each local month are train, 17-21 val, 22+ test (prepare_region.ipynb)
+    settings = json.load(open(DATA_DIR / "normalization_params.json"))["settings"]
+    for region in REGIONS:
+        norm = load_norm(region)
+        day = norm.index.tz_convert(TIMEZONES[region]).day
+        expected = np.where(day >= settings["test_start_day"], "test",
+                            np.where(day >= settings["val_start_day"], "val", "train"))
+        assert (norm["split"].to_numpy() == expected).all(), region
+        assert set(norm["split"]) == set(SPLITS), region
+        # local_hour agrees with the timestamps after the CAISO shift
+        assert (norm["local_hour"].to_numpy() == norm.index.tz_convert(TIMEZONES[region]).hour).all(), region
+
+
+def test_normalizer_fit_on_training_days_only():
+    # Renewables supply exactly RENEWABLE_SHARE of training demand, and firm capacity is the
+    # FIRM_QUANTILE of training residual demand; neither uses val or test days.
+    settings = json.load(open(DATA_DIR / "normalization_params.json"))["settings"]
+    for region in REGIONS:
+        train = load_norm(region).query("split == 'train'")
+        share = (train["solar"] + train["wind"]).sum() / train["demand"].sum()
+        assert np.isclose(share, settings["renewable_share"]), (region, share)
+        firm = (train["demand"] - train["solar"] - train["wind"]).quantile(settings["firm_quantile"])
+        assert np.isclose(firm, train["firm_cap"].iloc[0]), (region, firm)
+        assert np.isclose(train["demand"].mean(), 1.0), region
+
+
+def test_one_block_per_month_and_split():
+    # Five years of data -> 60 contiguous blocks per split. Guards against treating every
+    # hour as its own block (pandas 3 stores timestamps in microseconds, not nanoseconds).
+    for region in REGIONS:
+        for split in SPLITS:
+            env = BatteryEnv(region, split, episode_hours=None)
+            assert len(env.blocks) == 60, (region, split, len(env.blocks))
+        val = BatteryEnv(region, "val", episode_hours=None)
+        assert all(end - start == 120 for start, end in val.blocks), region  # no DST change on days 17-21
+
+
+def test_val_needs_short_episodes():
     try:
-        BatteryEnv("CISO", "val")
-    except ValueError:
+        BatteryEnv("CISO", "val")  # default episode_hours=168 > 120-hour val blocks
+    except ValueError as error:
+        assert "episode_hours" in str(error)
         return
-    raise AssertionError("expected a ValueError for a val split on one year of data")
+    raise AssertionError("expected a ValueError for 168-hour episodes on 120-hour val blocks")
 
 
 def test_no_battery_matches_harmony_baseline():
     # Unserved energy with no battery must match prepare_region.ipynb's unserved_nobatt
-    for region, name in (("CISO", "caiso"), ("ERCO", "ercot")):
-        norm = pd.read_csv(DATA_DIR / f"{name}_norm.csv")
-        for split in ("train", "test"):
-            part = norm[norm["is_test"] == (split == "test")]
+    for region in REGIONS:
+        norm = load_norm(region)
+        for split in SPLITS:
+            part = norm[norm["split"] == split]
             expected = 100 * part["unserved_nobatt"].clip(lower=0).sum() / part["demand"].sum()
             got = evaluate(no_battery_policy, region, split)["neue_pct"]
             assert np.isclose(got, expected), (region, split, got, expected)
@@ -44,13 +94,15 @@ def test_no_battery_matches_harmony_baseline():
 
 def test_original_rules_reproduce_known_results():
     # The original rules: three actions, charging only from renewable surplus, discharge
-    # only into a shortfall, no wear cost. Under these rules the simple rule is optimal
-    # (checked against a perfect-foresight linear program). With capacity 2.0 and power 0.5
-    # it removes CAISO 93.412 / 97.167 % and ERCOT 48.534 / 45.423 % of the shortfall.
+    # only into a shortfall, no wear cost. Under these rules the simple rule is optimal:
+    # on the 2021-2025 data it matches a perfect-foresight linear program (per block,
+    # same starting SoC) to 3 decimals in every region and split. With capacity 2.0 and
+    # power 0.5 it removes this % of the shortfall (train / val / test):
+    #   CAISO 75.715 / 98.946 / 98.603    ERCOT 46.096 / 56.561 / 37.800
     legacy = dict(action_levels=(1.0, 0.0, -1.0), allow_firm_charging=False,
                   discharge_displaces_firm=False, wear_cost=0.0)
-    expected = {("CISO", "train"): 93.412, ("CISO", "test"): 97.167,
-                ("ERCO", "train"): 48.534, ("ERCO", "test"): 45.423}
+    expected = {("CISO", "train"): 75.715, ("CISO", "val"): 98.946, ("CISO", "test"): 98.603,
+                ("ERCO", "train"): 46.096, ("ERCO", "val"): 56.561, ("ERCO", "test"): 37.800}
     for (region, split), pct in expected.items():
         got = evaluate(rule_based_policy, region, split, **legacy)["pct_of_shortfall_removed"]
         assert abs(got - pct) < 1e-3, (region, split, got)

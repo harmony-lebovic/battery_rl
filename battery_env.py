@@ -9,7 +9,7 @@ grid_discharge, soc).
 Units
 -----
 Harmony's normalized data (data/<region>_norm.csv): 1.0 = the region's average
-hourly demand. Each step is one hour, so power and energy share units.
+hourly demand on training days. Each step is one hour, so power and energy share units.
 battery_capacity=2.0 stores two hours of average demand.
 
 What happens each hour
@@ -41,6 +41,13 @@ otherwise it rises with how much firm capacity is in use:
 Both regions use the same formula, so prices differ only because of when
 renewables are available. Firm energy bought by the battery always costs at
 least price_min.
+
+Splits
+------
+prepare_region.ipynb assigns each hour to a split by its local calendar day:
+days 1-16 of each month are "train", 17-21 "val", and 22 to the end of the month
+"test". Validation blocks are 5 days (120 hours), so a "val" environment needs
+episode_hours <= 120 or episode_hours=None; evaluate() uses whole blocks.
 """
 
 from __future__ import annotations
@@ -66,8 +73,7 @@ REGION_TIMEZONES = {"caiso": "America/Los_Angeles", "ercot": "America/Chicago"}
 # (1.0, 0.0, -1.0) reproduces Valerie's three actions: 0 = charge, 1 = idle, 2 = discharge.
 DEFAULT_ACTION_LEVELS = (1.0, 0.5, 0.0, -0.5, -1.0)
 
-# Used when the data covers 3 or more years. One year of data uses the is_test column.
-DEFAULT_SPLIT_YEARS = {"train": (2021, 2022, 2023), "val": (2024,), "test": (2025,)}
+SPLITS = ("train", "val", "test", "all")
 
 # What the agent can observe, with fixed bounds shared by both regions.
 # "margin" = renewables + firm capacity - demand; negative means a shortfall.
@@ -88,7 +94,7 @@ FEATURE_BOUNDS = {
 DEFAULT_FEATURES = ("soc", "demand", "solar", "wind", "price", "margin",
                     "hour_sin", "hour_cos", "doy_sin", "doy_cos")
 
-ONE_HOUR_NS = 3_600 * 10**9
+ONE_HOUR = pd.Timedelta(hours=1)
 
 
 # ------------------------------------------------------------- one hour's flows
@@ -132,7 +138,6 @@ class BatteryEnv(gym.Env):
     voll : value of lost load, the cost of one unit of unserved energy, in price units
     wear_cost : cost per unit of energy moved through the battery, in price units
     observation_features : which FEATURE_BOUNDS keys the agent sees, in order
-    split_years : years in each split, used when the data covers 3+ years
     data_path : CSV to load; defaults to data/<region>_norm.csv
 
     reset() options
@@ -162,7 +167,6 @@ class BatteryEnv(gym.Env):
         voll: float = 100.0,
         wear_cost: float = 0.02,
         observation_features: tuple[str, ...] = DEFAULT_FEATURES,
-        split_years: dict | None = None,
         data_path: str | Path | None = None,
     ):
         super().__init__()
@@ -192,7 +196,7 @@ class BatteryEnv(gym.Env):
         self.wear_cost = float(wear_cost)
         self.observation_features = tuple(observation_features)
 
-        data = self._load_split(data_path, split, split_years or DEFAULT_SPLIT_YEARS)
+        data = self._load_split(data_path, split)
         self._compute_grid(data)
         self._compute_time_features(data)
         self._find_blocks()
@@ -210,25 +214,20 @@ class BatteryEnv(gym.Env):
 
     # ---------------------------------------------------------- setup helpers
 
-    def _load_split(self, data_path, split, split_years) -> pd.DataFrame:
+    def _load_split(self, data_path, split) -> pd.DataFrame:
         """Read the region's data and keep only the requested split."""
         path = Path(data_path) if data_path else DATA_DIR / f"{self.region}_norm.csv"
         data = pd.read_csv(path, index_col="Interval Start", parse_dates=True)
-        missing = {"demand", "solar", "wind", "firm_cap", "local_hour"} - set(data.columns)
+        missing = {"demand", "solar", "wind", "firm_cap", "local_hour", "split"} - set(data.columns)
         if missing:
             raise ValueError(f"{path.name} is missing {sorted(missing)}. The environment needs the "
                              "normalized files from prepare_region.ipynb (data/<region>_norm.csv), "
                              "not the raw or filled downloads.")
-        years = sorted(set(data.index.year))
 
         if split == "all":
             keep = np.ones(len(data), dtype=bool)
-        elif len(years) >= 3:
-            keep = np.isin(data.index.year, split_years[split])
-        elif split == "val":
-            raise ValueError(f"{path.name} covers {years}; a val split needs 3+ years of data")
         else:
-            keep = (data["is_test"] == (split == "test")).to_numpy()
+            keep = (data["split"] == split).to_numpy()
 
         if not keep.any():
             raise ValueError(f"no rows in split {split!r} of {path.name}")
@@ -268,7 +267,8 @@ class BatteryEnv(gym.Env):
 
     def _find_blocks(self) -> None:
         """Split rows into runs of consecutive hours, so episodes never jump in time."""
-        gaps = np.flatnonzero(np.diff(self.timestamps.asi8) != ONE_HOUR_NS) + 1
+        # Compare Timedeltas, not raw integers: pandas 3 may store times in us rather than ns
+        gaps = np.flatnonzero(self.timestamps[1:] - self.timestamps[:-1] != ONE_HOUR) + 1
         starts = np.r_[0, gaps]
         ends = np.r_[gaps, len(self.timestamps)]
         self.blocks = list(zip(starts.tolist(), ends.tolist()))
@@ -279,7 +279,9 @@ class BatteryEnv(gym.Env):
         valid = [np.arange(start, end - self.episode_hours + 1)
                  for start, end in self.blocks if end - start >= self.episode_hours]
         if not valid:
-            raise ValueError(f"episode_hours={self.episode_hours} is longer than every {self.split} block")
+            longest = max(end - start for start, end in self.blocks)
+            raise ValueError(f"episode_hours={self.episode_hours} is longer than every {self.split} block "
+                             f"(longest: {longest} hours). Use a shorter episode or episode_hours=None.")
         self._valid_starts = np.concatenate(valid)
 
     # ---------------------------------------------------------------- helpers
@@ -433,7 +435,7 @@ def _check_arguments(region, split, battery_capacity, max_power, efficiency,
                      initial_soc, action_levels, observation_features) -> None:
     if region not in REGION_NAMES:
         raise ValueError(f"region must be one of {sorted(REGION_NAMES)}, got {region!r}")
-    if split not in ("train", "val", "test", "all"):
+    if split not in SPLITS:
         raise ValueError(f"split must be train, val, test or all, got {split!r}")
     if battery_capacity <= 0 or max_power <= 0:
         raise ValueError("battery_capacity and max_power must be positive")
