@@ -14,6 +14,7 @@ import pandas as pd
 from gymnasium.utils.env_checker import check_env
 
 from battery_env import BatteryEnv, evaluate, no_battery_policy, rule_based_policy
+from perfect_foresight import perfect_foresight_bound
 
 REGIONS = ("CISO", "ERCO")
 FILES = {"CISO": "caiso", "ERCO": "ercot"}
@@ -94,18 +95,61 @@ def test_no_battery_matches_harmony_baseline():
 
 def test_original_rules_reproduce_known_results():
     # The original rules: three actions, charging only from renewable surplus, discharge
-    # only into a shortfall, no wear cost. Under these rules the simple rule is optimal:
-    # on the 2021-2025 data it matches a perfect-foresight linear program (per block,
-    # same starting SoC) to 3 decimals in every region and split. With capacity 2.0 and
-    # power 0.5 it removes this % of the shortfall (train / val / test):
-    #   CAISO 75.715 / 98.946 / 98.603    ERCOT 46.096 / 56.561 / 37.800
+    # only into a shortfall, no wear cost. Under these rules the simple rule is optimal: it
+    # matches the perfect-foresight LP to 3 decimals in every region and split (checked in
+    # test_simple_rule_optimal_under_original_rules). With capacity 2.0, power 0.5 and 85%
+    # round-trip efficiency it removes this % of the shortfall (train / val / test):
+    #   CAISO 75.085 / 98.526 / 98.143    ERCOT 45.115 / 55.545 / 37.168
     legacy = dict(action_levels=(1.0, 0.0, -1.0), allow_firm_charging=False,
                   discharge_displaces_firm=False, wear_cost=0.0)
-    expected = {("CISO", "train"): 75.715, ("CISO", "val"): 98.946, ("CISO", "test"): 98.603,
-                ("ERCO", "train"): 46.096, ("ERCO", "val"): 56.561, ("ERCO", "test"): 37.800}
+    expected = {("CISO", "train"): 75.085, ("CISO", "val"): 98.526, ("CISO", "test"): 98.143,
+                ("ERCO", "train"): 45.115, ("ERCO", "val"): 55.545, ("ERCO", "test"): 37.168}
     for (region, split), pct in expected.items():
         got = evaluate(rule_based_policy, region, split, **legacy)["pct_of_shortfall_removed"]
         assert abs(got - pct) < 1e-3, (region, split, got)
+
+
+def test_simple_rule_optimal_under_original_rules():
+    legacy = dict(action_levels=(1.0, 0.0, -1.0), allow_firm_charging=False,
+                  discharge_displaces_firm=False, wear_cost=0.0)
+    for region in REGIONS:
+        rule = evaluate(rule_based_policy, region, "val", **legacy)["unserved"]
+        bound = perfect_foresight_bound(region, "val", **legacy)["unserved"]
+        assert np.isclose(rule, bound, atol=1e-6), (region, rule, bound)
+
+
+def test_perfect_foresight_is_an_upper_bound():
+    # Default rules: the LP must score at least as well as every policy, and its tangent-line
+    # cost may only be optimistic (at or below the exact cost of its own plan), and only slightly.
+    for region in REGIONS:
+        bound = perfect_foresight_bound(region, "val")
+        for policy in (no_battery_policy, rule_based_policy):
+            assert bound["total_reward"] >= evaluate(policy, region, "val")["total_reward"], region
+        gap = bound["energy_cost_exact"] - bound["energy_cost"]
+        assert -1e-6 <= gap <= 0.01 * abs(bound["energy_cost_exact"]), (region, gap)
+
+
+def test_firm_cost_is_area_under_the_price_curve():
+    env = BatteryEnv("CISO", "train")
+    x = np.linspace(0, env.firm_cap, 2001)
+    area = np.concatenate([[0], np.cumsum(np.diff(x) * (env.marginal_price(x[1:]) + env.marginal_price(x[:-1])) / 2)])
+    assert np.allclose(env.firm_cost(x), area, atol=1e-6)
+    # Diminishing returns: displacing twice as much saves less than twice as much
+    full = env.firm_cap
+    one, two = env.firm_cost(full) - env.firm_cost(full - 0.2), env.firm_cost(full) - env.firm_cost(full - 0.4)
+    assert two < 2 * one
+
+
+def test_energy_cost_is_change_in_firm_cost():
+    env = BatteryEnv("CISO", "train", episode_hours=None)
+    rng = np.random.default_rng(1)
+    for _ in range(2000):
+        t = int(rng.integers(len(env.demand)))
+        env.reset(options={"start": t, "soc": float(rng.uniform())})
+        _, _, _, _, info = env.step(int(rng.integers(env.action_space.n)))
+        after = env.firm_used[t] - info["discharge_displace"] + info["charge_firm"]
+        assert -1e-12 <= after <= env.firm_cap + 1e-12
+        assert np.isclose(info["energy_cost"], env.firm_cost(after) - env.firm_cost(env.firm_used[t]))
 
 
 def test_energy_balance_and_limits_under_random_actions():

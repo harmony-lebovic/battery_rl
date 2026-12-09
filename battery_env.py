@@ -18,10 +18,14 @@ What happens each hour
    battery for free.
 2. Firm capacity (a constant block standing in for gas, nuclear, hydro and
    imports) serves what it can of the rest. Spare firm capacity can also charge
-   the battery, at that hour's price.
+   the battery, which raises firm output and so costs more.
 3. When discharging, the battery first covers any shortfall, then replaces firm
-   output, which saves that hour's price.
+   output, which lowers firm output and saves its cost.
 4. Whatever demand is still unmet is unserved energy.
+
+Battery: 85% round-trip efficiency (NREL 2025 ATB, utility-scale Li-ion), split
+evenly between charging and discharging. max_power limits the energy crossing the
+grid connection (the inverter rating) in either direction.
 
 Reward
 ------
@@ -29,18 +33,25 @@ The cost of serving demand, scaled so one unit of unserved energy costs 1:
 
     reward = -( unserved + (energy_cost + wear_cost * energy_moved) / voll )
 
-    energy_cost = price paid for firm energy charged - price saved by replacing firm output
+    energy_cost = C(firm output after the battery) - C(firm output before the battery)
 
-Price
------
-The battery does not move the price. It is 0 in hours with a renewable surplus;
-otherwise it rises with how much firm capacity is in use:
+Price and firm cost
+-------------------
+Firm plants run in merit order, cheapest first, so the price of the last unit of
+firm output x (the marginal price) rises with x:
 
-    price = price_min + (price_max - price_min) * (firm_used / firm_cap) ** price_exponent
+    price(x) = price_min + (price_max - price_min) * (x / firm_cap) ** price_exponent
 
-Both regions use the same formula, so prices differ only because of when
-renewables are available. Firm energy bought by the battery always costs at
-least price_min.
+C(x), the total cost of producing x units of firm output, is the area under that
+curve. The battery is charged or credited with the change in C its action causes,
+not price x quantity, so large moves earn diminishing returns: displacing firm
+output switches off the most expensive plants first, and buying firm energy
+switches on progressively more expensive ones. This is a system-cost (operator)
+view, not market payments.
+
+The price the agent observes is the price before the battery acts: price(firm_used),
+or 0 in hours with a renewable surplus. Both regions use the same curve, so costs
+differ only because of when renewables are available.
 
 Splits
 ------
@@ -155,7 +166,7 @@ class BatteryEnv(gym.Env):
         split: str = "train",
         battery_capacity: float = 2.0,
         max_power: float = 0.5,
-        efficiency: float = 0.90,
+        efficiency: float = 0.85,
         initial_soc: float = 0.5,
         action_levels: tuple[float, ...] = DEFAULT_ACTION_LEVELS,
         episode_hours: int | None = 168,
@@ -250,9 +261,17 @@ class BatteryEnv(gym.Env):
         self.shortfall = demand_after_renewables - self.firm_used          # unserved with no battery
         self.margin = renewables + self.firm_cap - self.demand
 
-        utilization = self.firm_used / self.firm_cap
-        tight_price = self.price_min + (self.price_max - self.price_min) * utilization ** self.price_exponent
-        self.price = np.where(self.surplus > 0, 0.0, tight_price)
+        self.price = np.where(self.surplus > 0, 0.0, self.marginal_price(self.firm_used))
+
+    def marginal_price(self, firm_output):
+        """Price of the last unit of firm output (the merit-order curve)."""
+        return self.price_min + (self.price_max - self.price_min) * (np.asarray(firm_output) / self.firm_cap) ** self.price_exponent
+
+    def firm_cost(self, firm_output):
+        """Total cost of producing `firm_output` units: the area under marginal_price from 0."""
+        x = np.asarray(firm_output)
+        e = self.price_exponent
+        return self.price_min * x + (self.price_max - self.price_min) * x ** (e + 1) / ((e + 1) * self.firm_cap ** e)
 
     def _compute_time_features(self, data: pd.DataFrame) -> None:
         """Local hour of day and day of year, as points on a circle."""
@@ -405,9 +424,10 @@ class BatteryEnv(gym.Env):
         return flows
 
     def _energy_cost(self, t: int, flows: HourFlows) -> float:
-        """Price paid for firm energy bought, minus price saved by replacing firm output."""
-        firm_price = max(self.price[t], self.price_min)  # firm energy is never free
-        return firm_price * flows.charge_firm - self.price[t] * flows.discharge_displace
+        """Change in total firm cost caused by the battery: positive when it buys, negative when it displaces."""
+        before = self.firm_used[t]
+        after = before - flows.discharge_displace + flows.charge_firm
+        return float(self.firm_cost(after) - self.firm_cost(before))
 
     def _info(self, t, level, flows, unserved, energy_cost) -> dict:
         return {

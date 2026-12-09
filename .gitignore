@@ -3,3 +3,6 @@
 
 # Python caches
 __pycache__/
+
+# Training outputs (model checkpoints and logs; regenerate by rerunning)
+results/
