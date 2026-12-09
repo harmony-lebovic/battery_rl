@@ -142,7 +142,9 @@ class BatteryEnv(gym.Env):
     battery_capacity : energy the battery holds, in hours of average demand
     max_power : most energy it can charge or discharge in one hour
     efficiency : round-trip efficiency; losses are split evenly between charging and discharging
-    initial_soc : state of charge at the start of each episode (0-1)
+    initial_soc : state of charge at the start of each episode: a number in [0, 1], or "random"
+        for a uniform draw in [0, 1] at every reset (used for training, so the agent learns to act
+        from any state). Evaluation and the perfect-foresight bound use a fixed number (default 0.5).
     action_levels : fraction of max_power for each action (+ charge, - discharge)
     episode_hours : episode length in hours; None runs a whole block of the split
     allow_firm_charging : whether the battery can charge from spare firm capacity
@@ -172,7 +174,7 @@ class BatteryEnv(gym.Env):
         battery_capacity: float = 2.0,
         max_power: float = 0.5,
         efficiency: float = 0.85,
-        initial_soc: float = 0.5,
+        initial_soc: float | str = 0.5,
         action_levels: tuple[float, ...] = DEFAULT_ACTION_LEVELS,
         episode_hours: int | None = 168,
         allow_firm_charging: bool = True,
@@ -196,7 +198,7 @@ class BatteryEnv(gym.Env):
         self.max_power = float(max_power)
         self.efficiency = float(efficiency)
         self.eta = float(np.sqrt(efficiency))  # one-way efficiency
-        self.initial_soc = float(initial_soc)
+        self.initial_soc = initial_soc if initial_soc == "random" else float(initial_soc)
 
         # Decisions and costs
         self.action_levels = tuple(float(level) for level in action_levels)
@@ -369,7 +371,13 @@ class BatteryEnv(gym.Env):
             self._end = block_end
         else:
             self._end = min(start + self.episode_hours, block_end)
-        self.energy = self.battery_capacity * float(options.get("soc", self.initial_soc))
+        if "soc" in options:
+            soc = float(options["soc"])
+        elif self.initial_soc == "random":
+            soc = float(self.np_random.uniform(0.0, 1.0))
+        else:
+            soc = self.initial_soc
+        self.energy = self.battery_capacity * soc
         return self._observation(), {"timestamp": self.timestamps[start]}
 
     def step(self, action):
@@ -466,8 +474,8 @@ def _check_arguments(region, split, battery_capacity, max_power, efficiency,
         raise ValueError("battery_capacity and max_power must be positive")
     if not 0 < efficiency <= 1:
         raise ValueError("efficiency must be in (0, 1]")
-    if not 0 <= initial_soc <= 1:
-        raise ValueError("initial_soc must be in [0, 1]")
+    if initial_soc != "random" and not 0 <= float(initial_soc) <= 1:
+        raise ValueError('initial_soc must be in [0, 1] or "random"')
     if not action_levels or any(abs(level) > 1 for level in action_levels):
         raise ValueError("action_levels must be non-empty fractions in [-1, 1]")
     unknown = set(observation_features) - set(FEATURE_BOUNDS)
@@ -539,7 +547,7 @@ def evaluate(policy: Policy, region: str, split: str = "test", **env_kwargs) -> 
         "region": env.region,
         "split": split,
         "unserved": unserved,
-        "neue_pct": 100 * unserved / float(env.demand.sum()),  # unserved as % of demand
+        "unserved_pct": 100 * unserved / float(env.demand.sum()),  # unserved energy as % of demand
         "unserved_hours": unserved_hours,
         "pct_of_shortfall_removed": pct_removed,
         "energy_cost": energy_cost,

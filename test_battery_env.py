@@ -72,6 +72,17 @@ def test_one_block_per_month_and_split():
         assert all(end - start == 120 for start, end in val.blocks), region  # no DST change on days 17-21
 
 
+def test_random_initial_soc():
+    # Training episodes can start at a random charge; a seed makes the draw reproducible,
+    # and the default (used for evaluation) stays fixed at 0.5.
+    env = BatteryEnv("CISO", "train", initial_soc="random")
+    starts = [env.reset()[0][0] for _ in range(500)]
+    assert min(starts) < 0.1 and max(starts) > 0.9
+    first = env.reset(seed=7)[0][0]
+    assert env.reset(seed=7)[0][0] == first
+    assert BatteryEnv("CISO", "val", episode_hours=None).reset()[0][0] == 0.5
+
+
 def test_val_needs_short_episodes():
     try:
         BatteryEnv("CISO", "val")  # default episode_hours=168 > 120-hour val blocks
@@ -88,7 +99,7 @@ def test_no_battery_matches_harmony_baseline():
         for split in SPLITS:
             part = norm[norm["split"] == split]
             expected = 100 * part["unserved_nobatt"].clip(lower=0).sum() / part["demand"].sum()
-            got = evaluate(no_battery_policy, region, split)["neue_pct"]
+            got = evaluate(no_battery_policy, region, split)["unserved_pct"]
             assert np.isclose(got, expected), (region, split, got, expected)
 
 
