@@ -14,7 +14,6 @@ import pandas as pd
 from gymnasium.utils.env_checker import check_env
 
 from battery_env import BatteryEnv, evaluate, no_battery_policy, rule_based_policy
-from perfect_foresight import perfect_foresight_bound
 
 REGIONS = ("CISO", "ERCO")
 FILES = {"CISO": "caiso", "ERCO": "ercot"}
@@ -97,7 +96,7 @@ def test_original_rules_reproduce_known_results():
     # The original rules: three actions, charging only from renewable surplus, discharge
     # only into a shortfall, no wear cost. Under these rules the simple rule is optimal: it
     # matches the perfect-foresight LP to 3 decimals in every region and split (checked in
-    # test_simple_rule_optimal_under_original_rules). With capacity 2.0, power 0.5 and 85%
+    # test_perfect_foresight.py). With capacity 2.0, power 0.5 and 85%
     # round-trip efficiency it removes this % of the shortfall (train / val / test):
     #   CAISO 75.085 / 98.526 / 98.143    ERCOT 45.115 / 55.545 / 37.168
     legacy = dict(action_levels=(1.0, 0.0, -1.0), allow_firm_charging=False,
@@ -107,26 +106,6 @@ def test_original_rules_reproduce_known_results():
     for (region, split), pct in expected.items():
         got = evaluate(rule_based_policy, region, split, **legacy)["pct_of_shortfall_removed"]
         assert abs(got - pct) < 1e-3, (region, split, got)
-
-
-def test_simple_rule_optimal_under_original_rules():
-    legacy = dict(action_levels=(1.0, 0.0, -1.0), allow_firm_charging=False,
-                  discharge_displaces_firm=False, wear_cost=0.0)
-    for region in REGIONS:
-        rule = evaluate(rule_based_policy, region, "val", **legacy)["unserved"]
-        bound = perfect_foresight_bound(region, "val", **legacy)["unserved"]
-        assert np.isclose(rule, bound, atol=1e-6), (region, rule, bound)
-
-
-def test_perfect_foresight_is_an_upper_bound():
-    # Default rules: the LP must score at least as well as every policy, and its tangent-line
-    # cost may only be optimistic (at or below the exact cost of its own plan), and only slightly.
-    for region in REGIONS:
-        bound = perfect_foresight_bound(region, "val")
-        for policy in (no_battery_policy, rule_based_policy):
-            assert bound["total_reward"] >= evaluate(policy, region, "val")["total_reward"], region
-        gap = bound["energy_cost_exact"] - bound["energy_cost"]
-        assert -1e-6 <= gap <= 0.01 * abs(bound["energy_cost_exact"]), (region, gap)
 
 
 def test_firm_cost_is_area_under_the_price_curve():
