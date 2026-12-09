@@ -81,8 +81,10 @@ REGION_NAMES = {"CISO": "caiso", "ERCO": "ercot", "caiso": "caiso", "ercot": "er
 REGION_TIMEZONES = {"caiso": "America/Los_Angeles", "ercot": "America/Chicago"}
 
 # Each action is a fraction of max_power: positive = charge, 0 = idle, negative = discharge.
+# Nine levels so the battery can match typical shortfalls: about 90% of shortfall hours are
+# smaller than 0.25 (half of max_power), and the smallest level here is 0.1 * 0.5 = 0.05.
 # (1.0, 0.0, -1.0) reproduces Valerie's three actions: 0 = charge, 1 = idle, 2 = discharge.
-DEFAULT_ACTION_LEVELS = (1.0, 0.5, 0.0, -0.5, -1.0)
+DEFAULT_ACTION_LEVELS = (1.0, 0.5, 0.25, 0.1, 0.0, -0.1, -0.25, -0.5, -1.0)
 
 SPLITS = ("train", "val", "test", "all")
 
@@ -147,7 +149,10 @@ class BatteryEnv(gym.Env):
     discharge_displaces_firm : whether discharge beyond the shortfall replaces firm output
     price_min, price_max, price_exponent : the price formula (see module docstring)
     voll : value of lost load, the cost of one unit of unserved energy, in price units
-    wear_cost : cost per unit of energy moved through the battery, in price units
+    wear_cost : cost per unit of energy moved through the battery (charge and discharge each
+        count), in price units. An anti-churn degradation term: 1 price unit is about
+        $90-100/MWh in real day-ahead prices, so 0.1 is about $9-10 per MWh moved, the low end
+        of published energy-throughput degradation costs (about $17-50/MWh of throughput).
     observation_features : which FEATURE_BOUNDS keys the agent sees, in order
     data_path : CSV to load; defaults to data/<region>_norm.csv
 
@@ -176,7 +181,7 @@ class BatteryEnv(gym.Env):
         price_max: float = 1.0,
         price_exponent: float = 2.0,
         voll: float = 100.0,
-        wear_cost: float = 0.02,
+        wear_cost: float = 0.1,
         observation_features: tuple[str, ...] = DEFAULT_FEATURES,
         data_path: str | Path | None = None,
     ):
