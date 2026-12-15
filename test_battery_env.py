@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from gymnasium.utils.env_checker import check_env
 
-from battery_env import BatteryEnv, evaluate, no_battery_policy, rule_based_policy
+from battery_env import BatteryEnv, evaluate, evaluate_splits, no_battery_policy, rule_based_policy
 
 REGIONS = ("CISO", "ERCO")
 FILES = {"CISO": "caiso", "ERCO": "ercot"}
@@ -83,6 +83,20 @@ def test_random_initial_soc():
     assert BatteryEnv("CISO", "val", episode_hours=None).reset()[0][0] == 0.5
 
 
+def test_continuous_evaluation():
+    # One unbroken run: every hour is scored exactly once, in its own split, and evaluate()
+    # gives the same numbers as evaluate_splits(). Block mode (each block restarts at 0.5) differs.
+    for region in REGIONS:
+        splits = evaluate_splits(rule_based_policy, region)
+        total_hours = len(BatteryEnv(region, "all", episode_hours=None).demand)
+        assert sum(m["hours"] for m in splits.values()) == total_hours
+        for name in SPLITS:
+            assert splits[name]["hours"] == len(BatteryEnv(region, name, episode_hours=None).demand)
+        assert evaluate(rule_based_policy, region, "val") == splits["val"]
+        blocks = evaluate(rule_based_policy, region, "val", mode="blocks")
+        assert blocks["hours"] == splits["val"]["hours"] and blocks["unserved"] != splits["val"]["unserved"]
+
+
 def test_val_needs_short_episodes():
     try:
         BatteryEnv("CISO", "val")  # default episode_hours=168 > 120-hour val blocks
@@ -106,14 +120,14 @@ def test_no_battery_matches_harmony_baseline():
 def test_original_rules_reproduce_known_results():
     # The original rules: three actions, charging only from renewable surplus, discharge
     # only into a shortfall, no wear cost. Under these rules the simple rule is optimal: it
-    # matches the perfect-foresight LP to 3 decimals in every region and split (checked in
-    # test_perfect_foresight.py). With capacity 2.0, power 0.5 and 85%
-    # round-trip efficiency it removes this % of the shortfall (train / val / test):
-    #   CAISO 75.085 / 98.526 / 98.143    ERCOT 45.115 / 55.545 / 37.168
+    # matches the perfect-foresight plan in every split (checked in test_perfect_foresight.py).
+    # Scored continuously (one run through all five years), with capacity 2.0, power 0.5 and
+    # 85% round-trip efficiency it removes this % of the shortfall (train / val / test):
+    #   CAISO 74.468 / 97.624 / 95.546    ERCOT 39.486 / 38.255 / 31.231
     legacy = dict(action_levels=(1.0, 0.0, -1.0), allow_firm_charging=False,
                   discharge_displaces_firm=False, wear_cost=0.0)
-    expected = {("CISO", "train"): 75.085, ("CISO", "val"): 98.526, ("CISO", "test"): 98.143,
-                ("ERCO", "train"): 45.115, ("ERCO", "val"): 55.545, ("ERCO", "test"): 37.168}
+    expected = {("CISO", "train"): 74.468, ("CISO", "val"): 97.624, ("CISO", "test"): 95.546,
+                ("ERCO", "train"): 39.486, ("ERCO", "val"): 38.255, ("ERCO", "test"): 31.231}
     for (region, split), pct in expected.items():
         got = evaluate(rule_based_policy, region, split, **legacy)["pct_of_shortfall_removed"]
         assert abs(got - pct) < 1e-3, (region, split, got)
