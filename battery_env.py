@@ -215,6 +215,7 @@ class BatteryEnv(gym.Env):
         self.observation_features = tuple(observation_features)
 
         data = self._load_split(data_path, split)
+        self.hour_split = data["split"].to_numpy()  # "train" / "val" / "test" label of every row
         self._compute_grid(data)
         self._compute_time_features(data)
         self._find_blocks()
@@ -509,50 +510,96 @@ def rule_based_policy(obs: np.ndarray, env: BatteryEnv) -> int:
 
 # ------------------------------------------------------------------- evaluation
 
-def evaluate(policy: Policy, region: str, split: str = "test", **env_kwargs) -> dict:
-    """Run `policy(obs, env)` over every hour of a split and report the metrics.
+SPLIT_NAMES = ("train", "val", "test")
 
-    Each contiguous block of the split is one episode. For a Stable-Baselines3 model:
+
+def _metrics(env: BatteryEnv, rows: np.ndarray, totals: dict, region: str, split: str) -> dict:
+    """Report the accumulated totals for the hours `rows` of `env`."""
+    unserved = totals["unserved"]
+    shortfall_without_battery = float(env.shortfall[rows].sum())
+    pct_removed = max(0.0, 100 * (1 - unserved / shortfall_without_battery)) if shortfall_without_battery > 0 else 0.0
+    return {
+        "region": env.region,
+        "split": split,
+        "hours": int(len(rows)),
+        "unserved": unserved,
+        "unserved_pct": 100 * unserved / float(env.demand[rows].sum()),  # unserved energy as % of demand
+        "unserved_hours": totals["unserved_hours"],
+        "pct_of_shortfall_removed": pct_removed,
+        "energy_cost": totals["energy_cost"],
+        "total_reward": totals["total_reward"],
+        "firm_energy_bought": totals["firm_bought"],
+        "throughput": totals["charged"] + totals["discharged"],
+        "full_cycles": totals["discharged"] / env.eta / env.battery_capacity,
+    }
+
+
+def _new_totals() -> dict:
+    return dict(unserved=0.0, energy_cost=0.0, total_reward=0.0, charged=0.0, discharged=0.0,
+                firm_bought=0.0, unserved_hours=0)
+
+
+def _add(totals: dict, reward: float, info: dict) -> None:
+    totals["unserved"] += info["unserved_energy"]
+    totals["energy_cost"] += info["energy_cost"]
+    totals["total_reward"] += reward
+    totals["charged"] += info["grid_charge"]
+    totals["discharged"] += info["grid_discharge"]
+    totals["firm_bought"] += info["charge_firm"]
+    if info["unserved_energy"] > 1e-12:
+        totals["unserved_hours"] += 1
+
+
+def evaluate_splits(policy: Policy, region: str, **env_kwargs) -> dict:
+    """Run `policy(obs, env)` once through every hour of the data and score each split separately.
+
+    One unbroken run from the first hour to the last, with no resets between splits or months:
+    the battery enters each validation or test week with whatever charge its own behavior on the
+    preceding days left it, and nothing ends at a block boundary. The starting state of charge
+    (initial_soc, default 0.5) applies once, at the first hour of the data. Each split's metrics
+    add up only the hours that belong to it. Returns {"train": {...}, "val": {...}, "test": {...}}.
+    """
+    env = BatteryEnv(region=region, split="all", episode_hours=None, **env_kwargs)
+    totals = {name: _new_totals() for name in SPLIT_NAMES}
+    soc = None
+    for block in range(len(env.blocks)):  # the full data is one block unless it has gaps
+        options = {"block": block} if soc is None else {"block": block, "soc": soc}
+        obs, _ = env.reset(options=options)
+        done = False
+        while not done:
+            t = env.current_step
+            obs, reward, terminated, truncated, info = env.step(policy(obs, env))
+            _add(totals[env.hour_split[t]], reward, info)
+            done = terminated or truncated
+        soc = env.soc  # carry the charge across a gap in the data, if there is one
+    return {name: _metrics(env, np.flatnonzero(env.hour_split == name), totals[name], region, name)
+            for name in SPLIT_NAMES}
+
+
+def evaluate(policy: Policy, region: str, split: str = "test", mode: str = "continuous", **env_kwargs) -> dict:
+    """Score `policy(obs, env)` on one split and report the metrics.
+
+    mode="continuous" (default): one unbroken run through all the data, scored on this split's
+        hours only (see evaluate_splits). This is the main evaluation.
+    mode="blocks": each contiguous block of the split is a separate episode starting at
+        initial_soc (0.5), with nothing before or after it. Faster, but every block starts with
+        free stored energy and ends without consequences.
+
+    For a Stable-Baselines3 model:
         evaluate(lambda obs, env: int(model.predict(obs, deterministic=True)[0]), "CISO")
     """
+    if mode == "continuous":
+        return evaluate_splits(policy, region, **env_kwargs)[split]
+    if mode != "blocks":
+        raise ValueError('mode must be "continuous" or "blocks"')
+
     env = BatteryEnv(region=region, split=split, episode_hours=None, **env_kwargs)
-
-    unserved = energy_cost = total_reward = 0.0
-    charged = discharged = firm_bought = 0.0
-    unserved_hours = 0
-
+    totals = _new_totals()
     for block in range(len(env.blocks)):
         obs, _ = env.reset(options={"block": block})
         done = False
         while not done:
             obs, reward, terminated, truncated, info = env.step(policy(obs, env))
+            _add(totals, reward, info)
             done = terminated or truncated
-
-            unserved += info["unserved_energy"]
-            energy_cost += info["energy_cost"]
-            total_reward += reward
-            charged += info["grid_charge"]
-            discharged += info["grid_discharge"]
-            firm_bought += info["charge_firm"]
-            if info["unserved_energy"] > 1e-12:
-                unserved_hours += 1
-
-    shortfall_without_battery = float(env.shortfall.sum())
-    if shortfall_without_battery > 0:
-        pct_removed = max(0.0, 100 * (1 - unserved / shortfall_without_battery))
-    else:
-        pct_removed = 0.0
-
-    return {
-        "region": env.region,
-        "split": split,
-        "unserved": unserved,
-        "unserved_pct": 100 * unserved / float(env.demand.sum()),  # unserved energy as % of demand
-        "unserved_hours": unserved_hours,
-        "pct_of_shortfall_removed": pct_removed,
-        "energy_cost": energy_cost,
-        "total_reward": total_reward,
-        "firm_energy_bought": firm_bought,
-        "throughput": charged + discharged,
-        "full_cycles": discharged / env.eta / env.battery_capacity,
-    }
+    return _metrics(env, np.arange(len(env.demand)), totals, region, split)
