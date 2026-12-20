@@ -44,6 +44,12 @@ from battery_env import BatteryEnv, evaluate
 RESULTS_DIR = Path(__file__).resolve().parent / "results" / "gamma"
 DEFAULT_SEEDS = (0, 1, 2, 3, 4)
 
+# The environment settings that define the task, saved with every run (same list as train_ppo.py),
+# so a later step (e.g. transfer.py) can check that a policy is used under the rules it learned.
+ENV_SETTINGS = ("battery_capacity", "max_power", "efficiency", "action_levels",
+                "allow_firm_charging", "discharge_displaces_firm", "price_min", "price_max",
+                "price_exponent", "voll", "wear_cost", "observation_features", "firm_cap")
+
 
 # ------------------------------------------------------------------ settings
 
@@ -180,13 +186,15 @@ class ValidationCallback(BaseCallback):
         return True
 
 
-def train_run(cfg: RunConfig, results_dir: Path = RESULTS_DIR, verbose: int = 0) -> dict:
-    """Train one DQN agent and return its log (also saved as log.json)."""
-    out_dir = Path(results_dir) / cfg.name
-    out_dir.mkdir(parents=True, exist_ok=True)
+def env_settings(region: str, **env_kwargs) -> dict:
+    """The task a policy trains on: the env's rules as they would actually be built (JSON-ready)."""
+    env = BatteryEnv(region, "train", **env_kwargs)
+    return json.loads(json.dumps({key: getattr(env, key) for key in ENV_SETTINGS}))
 
-    env = Monitor(BatteryEnv(cfg.region, "train", episode_hours=cfg.episode_hours, **train_env_kwargs(cfg)))
-    model = DQN(
+
+def make_model(cfg: RunConfig, env, verbose: int = 0) -> DQN:
+    """A fresh DQN agent with this config's settings (also used for transfer.py's scratch agents)."""
+    return DQN(
         "MlpPolicy", env,
         gamma=cfg.gamma,
         learning_rate=cfg.learning_rate,
@@ -201,6 +209,15 @@ def train_run(cfg: RunConfig, results_dir: Path = RESULTS_DIR, verbose: int = 0)
         seed=cfg.seed,
         verbose=verbose,
     )
+
+
+def train_run(cfg: RunConfig, results_dir: Path = RESULTS_DIR, verbose: int = 0) -> dict:
+    """Train one DQN agent and return its log (also saved as log.json)."""
+    out_dir = Path(results_dir) / cfg.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    env = Monitor(BatteryEnv(cfg.region, "train", episode_hours=cfg.episode_hours, **train_env_kwargs(cfg)))
+    model = make_model(cfg, env, verbose)
     callback = ValidationCallback(cfg, out_dir)
 
     start = time.time()
@@ -208,7 +225,9 @@ def train_run(cfg: RunConfig, results_dir: Path = RESULTS_DIR, verbose: int = 0)
     model.save(out_dir / "final_model")
 
     log = {
+        "algorithm": "DQN",
         "config": asdict(cfg),
+        "env": env_settings(cfg.region, **eval_env_kwargs(cfg)),
         "name": cfg.name,
         "wall_seconds": time.time() - start,
         "evals": callback.evals,
