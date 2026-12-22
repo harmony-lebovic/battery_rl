@@ -18,16 +18,16 @@ perfect-foresight plan (100%), in total undiscounted reward.
 
 | | Gap closed | Report |
 |---|---|---|
-| PPO on CISO (home grid) | 65.7% | Table 3 |
-| DQN on CISO (home grid) | 48.8% | Table 3 |
-| CISO PPO policy on ERCO, no retraining (zero-shot) | 33.9% | Table 4 |
-| Fine-tuned on ERCO, after 12 months of data | 17.2% | Table 4 |
-| Trained from scratch on ERCO, after 12 months | 28.6% | Table 4 |
-| Fine-tuned / scratch after 60 months | 41.3% / 47.1% | Table 4 |
+| PPO on CISO (home grid) | 65.7% | Table 2 |
+| DQN on CISO (home grid) | 48.8% | Table 2 |
+| CISO PPO policy on ERCO, no retraining (zero-shot) | 33.9% | Table 3 |
+| Fine-tuned on ERCO, after 12 months of data | 17.2% | Table 3 |
+| Trained from scratch on ERCO, after 12 months | 28.6% | Table 3 |
+| Fine-tuned / scratch after 60 months | 41.3% / 47.1% | Table 3 |
 
 Fine-tuning slips because the first ERCO months (spring 2021) have no shortfalls: with only cost and wear to
 learn from, the policy learns to keep the battery empty. Fine-tuning on six shortfall-rich months instead
-raises the zero-shot policy to 42.2%; six months without shortfall drop it to the no-battery level (Table 5).
+raises the zero-shot policy to 42.2%; six months without shortfall drop it to the no-battery level (Table 4).
 
 ## Repository layout
 
@@ -42,14 +42,14 @@ fetch_data.py            Downloads hourly EIA-930 demand, solar and wind (option
 
 prepare_region.ipynb     Cleaning, CISO timestamp shift, train/validation/test split, normalization,
                          firm capacity (writes data/*_norm.csv)
-ppo_experiment.ipynb     PPO vs. DQN on CISO (report Section 4.2, Table 3, Figures 1-2)
+ppo_experiment.ipynb     PPO vs. DQN on CISO (report Section 4.2, Table 2, Figures 1-2)
 transfer_experiment.ipynb  Transfer experiment and shortfall-light follow-up (report Sections 4.3-4.4,
-                         Tables 4-5, Figures 3-4)
+                         Tables 3-4, Figures 3-4)
 
 data/                    Raw, gap-filled and normalized hourly data for both regions, 2021-2025
 transfer_results/        Saved results that transfer_experiment.ipynb reads (stage results, LR sweep,
                          follow-up checkpoints)
-preliminary_dqn/         Preliminary DQN transfer on an earlier, simplified environment (Section 4.1, Table 2)
+preliminary_dqn/         Preliminary DQN transfer on an earlier, simplified environment (Section 4.1, Table 1)
 figures/                 Report figures, written by the notebooks
 tests/                   Unit tests (pytest)
 ```
@@ -92,7 +92,7 @@ The `.py` files are importable modules; the experiments are run from the noteboo
    `data/normalization_params.json`. Splits: days 1–16 of each month train, 17–21 validation, 22+ test.
 2. **PPO vs. DQN on CISO:** `ppo_experiment.ipynb` (5 seeds × 1M steps each).
 3. **Transfer and shortfall-light follow-up:** `transfer_experiment.ipynb`. By default it loads the saved
-   results in `transfer_results/` and redraws Tables 4-5 and Figures 3-4; set `RUN = True` to re-run
+   results in `transfer_results/` and redraws Tables 3-4 and Figures 3-4; set `RUN = True` to re-run
    the experiments from the CISO PPO policies (stages of 1, 3, 6, 12, 24 and 60 months, 333,333 steps per
    stage, 5 paired seeds; many CPU hours).
 
