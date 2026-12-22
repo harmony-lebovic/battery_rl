@@ -5,4 +5,6 @@
 __pycache__/
 
 # Training outputs (model checkpoints and logs; regenerate by rerunning)
-results/
+results/*
+# ...except the small summary results behind the report's transfer tables and figures
+!results/transfer_ppo/
