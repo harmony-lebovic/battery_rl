@@ -43,20 +43,20 @@ fetch_data.py            Downloads hourly EIA-930 demand, solar and wind (option
 prepare_region.ipynb     Cleaning, CISO timestamp shift, train/validation/test split, normalization,
                          firm capacity (writes data/*_norm.csv)
 ppo_experiment.ipynb     PPO vs. DQN on CISO (report Section 4.2, Table 3, Figures 1-2)
-transfer_experiment.ipynb  Transfer experiment (report Section 4.3, Table 4, Figure 3)
+transfer_experiment.ipynb  Transfer experiment and shortfall-light follow-up (report Sections 4.3-4.4,
+                         Tables 4-5, Figures 3-4)
 
 data/                    Raw, gap-filled and normalized hourly data for both regions, 2021-2025
-results/transfer_ppo/    Saved results and figure scripts for Tables 4-5 and Figures 3-4
+results/transfer_ppo/    Saved results that transfer_experiment.ipynb reads (stage results, LR sweep,
+                         follow-up checkpoints)
 preliminary_dqn/         Preliminary DQN transfer on an earlier, simplified environment (Section 4.1, Table 2)
-figures/                 Report figures; figures/animations/ has three short videos made from the results
+figures/                 Report figures, written by the notebooks
 tests/                   Unit tests (pytest)
-archive/                 Earlier work not used in the report: the first data pipeline and environment
-                         prototype, and a discount-factor sweep under a previous environment version
 ```
 
 The modules at the top level are imported by the notebooks and tests, so run notebooks from the repo folder.
-Notebooks in `preliminary_dqn/` and `archive/` are kept with their saved outputs; they expect the folder
-layout they were written in and may not re-run as they are.
+The notebook in `preliminary_dqn/` is kept with its saved outputs; it was written for an earlier version of
+the environment and may not re-run as it is.
 
 ## System and installation
 
@@ -66,7 +66,7 @@ CPU; no GPU is needed. Package versions are pinned in `requirements.txt`.
 ```bash
 conda create -n battery-rl python=3.12
 conda activate battery-rl
-python -m pip install -r requirements.txt pytest
+python -m pip install -r requirements.txt pytest jupyter
 python -m pytest           # 36 unit tests, about 15 minutes on a laptop CPU
 ```
 
@@ -91,9 +91,10 @@ The `.py` files are importable modules; the experiments are run from the noteboo
 1. **Environment and data:** `prepare_region.ipynb` writes `data/caiso_norm.csv`, `data/ercot_norm.csv` and
    `data/normalization_params.json`. Splits: days 1–16 of each month train, 17–21 validation, 22+ test.
 2. **PPO vs. DQN on CISO:** `ppo_experiment.ipynb` (5 seeds × 1M steps each).
-3. **Transfer:** `transfer_experiment.ipynb` loads the CISO PPO policies from their run folders and runs the
-   staged experiment (stages of 1, 3, 6, 12, 24 and 60 months, 333,333 steps per stage, 5 paired seeds).
-4. **Shortfall-light follow-up:** code in `results/transfer_ppo/mechanism.py`, figures from `mechanism_figure.py` and `transfer_ppo_figure.py`.
+3. **Transfer and shortfall-light follow-up:** `transfer_experiment.ipynb`. By default it loads the saved
+   results in `results/transfer_ppo/` and redraws Tables 4-5 and Figures 3-4; set `RUN = True` to re-run
+   the experiments from the CISO PPO policies (stages of 1, 3, 6, 12, 24 and 60 months, 333,333 steps per
+   stage, 5 paired seeds; many CPU hours).
 
 Training runs write model checkpoints and logs to `results/`, which git ignores except for the summary
 results listed above.

@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 HERE = Path(__file__).resolve().parent
-csv = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "mechanism_checkpoints.csv"
+csv = Path(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].endswith(".csv") else HERE / "mechanism_checkpoints.csv"
 m = pd.read_csv(csv)
 
 GRAY, INK, TEAL, GOLD = "#6b6b6b", "#333333", "#1b9e77", "#c9a227"

@@ -9,3 +9,7 @@ __pycache__/
 results/*
 # ...except the small summary results behind the report's transfer tables and figures
 !results/transfer_ppo/
+
+# Not part of the report: earlier work, and the videos (submitted separately)
+archive/
+figures/animations/

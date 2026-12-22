@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 
 HERE = Path(__file__).resolve().parent
-csv = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "transfer_ppo_stage_results.csv"
+csv = Path(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].endswith(".csv") else HERE / "transfer_ppo_stage_results.csv"
 df = pd.read_csv(csv)
 
 ORANGE, PURPLE, GRAY, INK = "#f47230", "#7b4fc9", "#6b6b6b", "#333333"

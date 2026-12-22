@@ -1,13 +1,17 @@
-"""Mechanism test: fine-tune each CAISO PPO source on 6 quiet vs 6 shortfall-rich ERCOT months
+"""Shortfall-light follow-up (report Section 4.4, Table 5, Figure 4).
+
+Mechanism test: fine-tune each CAISO PPO source on 6 quiet vs 6 shortfall-rich ERCOT months
 (same steps and learning rate as the main grid), checkpoint every 4 PPO updates, and score each
 checkpoint in one continuous ERCOT rollout."""
-import json, sys, time, warnings
+import json, os, sys, time, warnings
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 warnings.filterwarnings("ignore")
-REPO = "/home/claude/harmony-lebovic/battery_rl"
-OUT = "/home/claude/transfer_run/mechanism"
-sys.path.insert(0, REPO)
-import os; os.chdir(REPO)
+REPO = Path(__file__).resolve().parents[2]        # the repo folder (this file is in results/transfer_ppo/)
+OUT = Path(__file__).resolve().parent / "mechanism_runs"   # one CSV per set and seed; mechanism_checkpoints.csv joins them
+OUT.mkdir(exist_ok=True)
+sys.path.insert(0, str(REPO))
+os.chdir(REPO)
 
 MONTH_SETS = {"quiet": [202103, 202104, 202105, 202111, 202112, 202204],
               "rich": [202106, 202108, 202109, 202207, 202208, 202209]}
@@ -52,4 +56,7 @@ if __name__ == "__main__":
     with ProcessPoolExecutor(max_workers=2) as pool:
         for msg in pool.map(run, *zip(*jobs)):
             print(time.strftime("%H:%M:%S"), msg, flush=True)
+    import pandas as pd
+    pd.concat(pd.read_csv(p) for p in sorted(OUT.glob("*.csv"))).to_csv(
+        Path(__file__).resolve().parent / "mechanism_checkpoints.csv", index=False)
     print("ALL DONE", flush=True)
