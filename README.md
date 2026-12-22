@@ -47,7 +47,7 @@ transfer_experiment.ipynb  Transfer experiment and shortfall-light follow-up (re
                          Tables 4-5, Figures 3-4)
 
 data/                    Raw, gap-filled and normalized hourly data for both regions, 2021-2025
-results/transfer_ppo/    Saved results that transfer_experiment.ipynb reads (stage results, LR sweep,
+transfer_results/        Saved results that transfer_experiment.ipynb reads (stage results, LR sweep,
                          follow-up checkpoints)
 preliminary_dqn/         Preliminary DQN transfer on an earlier, simplified environment (Section 4.1, Table 2)
 figures/                 Report figures, written by the notebooks
@@ -92,12 +92,11 @@ The `.py` files are importable modules; the experiments are run from the noteboo
    `data/normalization_params.json`. Splits: days 1–16 of each month train, 17–21 validation, 22+ test.
 2. **PPO vs. DQN on CISO:** `ppo_experiment.ipynb` (5 seeds × 1M steps each).
 3. **Transfer and shortfall-light follow-up:** `transfer_experiment.ipynb`. By default it loads the saved
-   results in `results/transfer_ppo/` and redraws Tables 4-5 and Figures 3-4; set `RUN = True` to re-run
+   results in `transfer_results/` and redraws Tables 4-5 and Figures 3-4; set `RUN = True` to re-run
    the experiments from the CISO PPO policies (stages of 1, 3, 6, 12, 24 and 60 months, 333,333 steps per
    stage, 5 paired seeds; many CPU hours).
 
-Training runs write model checkpoints and logs to `results/`, which git ignores except for the summary
-results listed above.
+Training runs write model checkpoints and logs to `results/`, which git ignores.
 
 ## References
 

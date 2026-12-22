@@ -6,9 +6,7 @@ __pycache__/
 .pytest_cache/
 
 # Training outputs (model checkpoints and logs; regenerate by rerunning)
-results/*
-# ...except the small summary results behind the report's transfer tables and figures
-!results/transfer_ppo/
+results/
 
 # Not part of the report: earlier work, and the videos (submitted separately)
 archive/
