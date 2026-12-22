@@ -3,6 +3,7 @@
 
 # Python caches
 __pycache__/
+.pytest_cache/
 
 # Training outputs (model checkpoints and logs; regenerate by rerunning)
 results/*

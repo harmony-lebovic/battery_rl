@@ -31,32 +31,47 @@ raises the zero-shot policy to 42.2%; six months without shortfall drop it to th
 
 ## Repository layout
 
-| Path | What it is |
-|---|---|
-| `battery_env.py` | Gymnasium environment: firm capacity, price curve, 9 action levels, reward, continuous five-year evaluation (`evaluate_splits`) |
-| `perfect_foresight.py` | Perfect-foresight benchmark (linear program over the five years in rolling windows) |
-| `train.py` | DQN training with validation checkpoints; shared scoring and log format |
-| `train_ppo.py` | PPO training, scored the same way as DQN |
-| `transfer.py` | Staged transfer experiment: zero-shot, then fine-tuned vs. scratch agents as ERCO months arrive |
-| `test_*.py` | Unit tests (`pytest`) |
-| `fetch_data.py` | Downloads hourly EIA-930 demand, solar and wind (and optional day-ahead prices, used only for reference) |
-| `prepare_region.ipynb` | Cleaning, CISO timestamp shift, train/validation/test split, normalization, firm capacity |
-| `ppo_experiment.ipynb` | PPO vs. DQN on CISO (report §4.2, Table 3, Figures 1–2) |
-| `transfer_experiment.ipynb` | Transfer experiment (report §4.3, Table 4, Figure 3) |
-| `gamma_experiment.ipynb` | Early discount-factor sweep under a previous version of the environment (not in the report) |
-| `preliminary_dqn/` | Preliminary DQN transfer on an earlier, simplified environment (report §4.1, Table 2) |
-| `results/transfer_ppo/` | Saved results and figure scripts for the transfer and shortfall experiments (Tables 4–5, Figures 3–4) |
-| `data/` | Raw, gap-filled and normalized hourly data for both regions, 2021–2025 |
-| `data_microenvironment_Valerie/` | Early data pipeline and environment prototype |
-| `figures/` | Report figures; `figures/animations/` has three short videos made from the results |
+```
+battery_env.py           Gymnasium environment: firm capacity, price curve, 9 action levels, reward,
+                         continuous five-year evaluation (evaluate_splits)
+perfect_foresight.py     Perfect-foresight benchmark (linear program in rolling windows)
+train.py                 DQN training with validation checkpoints; shared scoring and log format
+train_ppo.py             PPO training, scored the same way as DQN
+transfer.py              Staged transfer: zero-shot, then fine-tuned vs. scratch agents as ERCO months arrive
+fetch_data.py            Downloads hourly EIA-930 demand, solar and wind (optional day-ahead prices, unused)
 
-## Setup
+prepare_region.ipynb     Cleaning, CISO timestamp shift, train/validation/test split, normalization,
+                         firm capacity (writes data/*_norm.csv)
+ppo_experiment.ipynb     PPO vs. DQN on CISO (report Section 4.2, Table 3, Figures 1-2)
+transfer_experiment.ipynb  Transfer experiment (report Section 4.3, Table 4, Figure 3)
+
+data/                    Raw, gap-filled and normalized hourly data for both regions, 2021-2025
+results/transfer_ppo/    Saved results and figure scripts for Tables 4-5 and Figures 3-4
+preliminary_dqn/         Preliminary DQN transfer on an earlier, simplified environment (Section 4.1, Table 2)
+figures/                 Report figures; figures/animations/ has three short videos made from the results
+tests/                   Unit tests (pytest)
+archive/                 Earlier work not used in the report: the first data pipeline and environment
+                         prototype, and a discount-factor sweep under a previous environment version
+```
+
+The modules at the top level are imported by the notebooks and tests, so run notebooks from the repo folder.
+Notebooks in `preliminary_dqn/` and `archive/` are kept with their saved outputs; they expect the folder
+layout they were written in and may not re-run as they are.
+
+## System and installation
+
+Developed and tested on Windows (Anaconda, Python 3.12) and Linux (Python 3.12). Everything runs on a
+CPU; no GPU is needed. Package versions are pinned in `requirements.txt`.
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt pytest
-pytest                     # runs the unit tests
+conda create -n battery-rl python=3.12
+conda activate battery-rl
+python -m pip install -r requirements.txt pytest
+python -m pytest           # 36 unit tests, about 15 minutes on a laptop CPU
 ```
+
+Without Anaconda, a virtual environment works the same way:
+`python -m venv .venv`, activate it, then the `pip install` line above.
 
 To download the data again, put your free API keys in `eia_authentication.env` in the repo folder
 (ignored by git):

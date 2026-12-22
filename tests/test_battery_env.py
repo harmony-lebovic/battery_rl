@@ -19,7 +19,7 @@ REGIONS = ("CISO", "ERCO")
 FILES = {"CISO": "caiso", "ERCO": "ercot"}
 TIMEZONES = {"CISO": "America/Los_Angeles", "ERCO": "America/Chicago"}
 SPLITS = ("train", "val", "test")
-DATA_DIR = Path(__file__).resolve().parent / "data"
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 
 def load_norm(region):
